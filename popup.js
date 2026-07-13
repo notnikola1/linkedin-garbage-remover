@@ -91,6 +91,11 @@ input.addEventListener("keydown", (e) => {
   if (e.key === "Enter") addFromInput();
 });
 
+let websiteButton = document.getElementById('websiteLink');
+websiteButton.addEventListener('click', function(){
+    window.open('https://royalsoftworks.com')
+})
+
 importBtn.addEventListener("click", () => importFile.click());
 importFile.addEventListener("change", () => {
   importTxt(importFile.files[0]);
