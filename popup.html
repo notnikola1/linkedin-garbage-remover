@@ -51,6 +51,7 @@
     }
     .add-row input {
       flex: 1;
+      min-width: 0;
       padding: 8px 10px;
       border: 1px solid #b6b3ad;
       border-radius: 6px;
@@ -59,6 +60,7 @@
     }
     .add-row input:focus { border-color: #0a66c2; box-shadow: 0 0 0 1px #0a66c2; }
     .add-row button {
+      flex-shrink: 0;
       padding: 8px 14px;
       border: none;
       border-radius: 6px;
@@ -171,11 +173,35 @@
     }
 
     footer {
-      padding: 8px 16px 12px;
-      font-size: 11px;
-      color: #666;
+      padding: 10px 16px 14px;
       border-top: 1px solid #e0ddd7;
     }
+    footer .footer-note {
+      font-size: 11px;
+      line-height: 1.5;
+      color: #666;
+    }
+    footer .footer-promo {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed #e0ddd7;
+      font-size: 12px;
+      color: #56687a;
+    }
+    footer .footer-link {
+      border: none;
+      background: none;
+      padding: 0;
+      color: #0a66c2;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    footer .footer-link:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -250,11 +276,11 @@
   </section>
 
   <footer>
-    Case-insensitive. Feed filter matches anywhere in a post: author, headline, text, hashtags. Job filters match company name, position title, and (for description words) the full job ad body. Changes apply instantly.
-      <br/>
-      <div style="font-size: large">This is a freebie - more stuff at
-          <div style='color: teal; cursor: pointer' id="websiteLink">Royal SoftWorks website</div>
-      </div>
+    <p class="footer-note">Case-insensitive. Feed filter matches anywhere in a post: author, headline, text, hashtags. Job filters match company name, position title, and (for description words) the full job ad body. Changes apply instantly.</p>
+    <div class="footer-promo">
+      <span>Free forever &middot; more tools at</span>
+      <button type="button" id="websiteLink" class="footer-link">Royal SoftWorks &rarr;</button>
+    </div>
   </footer>
 
   <script src="popup.js"></script>

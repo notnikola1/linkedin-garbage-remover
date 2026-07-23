@@ -19,18 +19,28 @@
     return null;
   }
 
-  // Creates a hide/unhide pair bound to a given pair of marker attributes,
+  // Creates a hide/unhide pair bound to a given set of marker attributes,
   // so feed posts, job cards and the job details pane can each be tracked
   // independently without stepping on one another.
-  function makeHider(hiddenAttr, prevDisplayAttr) {
+  //
+  // scannedAttr marks a root that's been checked and did NOT match, so
+  // routine mutation-triggered rescans can skip it instead of recomputing
+  // textContent for the same (potentially huge, ever-growing) set of posts
+  // on every single DOM tick. LinkedIn's feed/job list never unmount old
+  // items as you scroll, so without this cache the per-tick cost grows
+  // unbounded for the life of the tab - that's what was driving memory/CPU
+  // through the roof on long sessions.
+  function makeHider(hiddenAttr, prevDisplayAttr, scannedAttr) {
     return {
       hiddenAttr,
+      scannedAttr,
       hide(root, word) {
         if (!root.hasAttribute(prevDisplayAttr)) {
           // e.g. a lazy-mount wrapper carries inline "display: contents" - keep it for restore
           root.setAttribute(prevDisplayAttr, root.style.display || "");
         }
         root.setAttribute(hiddenAttr, word);
+        root.removeAttribute(scannedAttr);
         root.style.setProperty("display", "none", "important");
       },
       unhide(root) {
@@ -43,6 +53,14 @@
         root.removeAttribute(hiddenAttr);
         root.removeAttribute(prevDisplayAttr);
       },
+      markScanned(root) {
+        root.setAttribute(scannedAttr, "");
+      },
+      clearAllScanned() {
+        for (const el of document.querySelectorAll(`[${scannedAttr}]`)) {
+          el.removeAttribute(scannedAttr);
+        }
+      },
     };
   }
 
@@ -51,10 +69,15 @@
   let blockedPositions = [];
   let blockedJobDescriptions = [];
   let rescanScheduled = false;
+  let pendingMutations = [];
 
   // --- Feed post filter ---------------------------------------------------
 
-  const feedHider = makeHider("data-liwb-hidden", "data-liwb-prev-display");
+  const feedHider = makeHider(
+    "data-liwb-hidden",
+    "data-liwb-prev-display",
+    "data-liwb-scanned"
+  );
 
   // LinkedIn's feed DOM has changed over time; cover both variants.
   // New (2025+) feed: obfuscated class names, posts are div[role="listitem"]
@@ -71,26 +94,66 @@
     return el.closest("div[data-lazy-mount-id]") || el;
   }
 
-  function applyFeedFilter() {
-    // Re-check posts we previously hid, so removing a word un-hides them instantly.
-    for (const root of document.querySelectorAll(`[${feedHider.hiddenAttr}]`)) {
-      const text = (root.textContent || "").toLowerCase();
-      const match = findMatch(blockedWords, text);
-      if (match) {
-        root.setAttribute(feedHider.hiddenAttr, match);
-      } else {
-        feedHider.unhide(root);
+  // Walk up from a mutated node to the feed post root it belongs to, if any.
+  // Used to invalidate a single post's "already scanned, no match" marker
+  // when LinkedIn edits its content in place (e.g. a translation swap or a
+  // "see more" expansion), without re-deriving anything else.
+  function feedRootFromMutationTarget(target) {
+    const el = target.nodeType === 1 ? target : target.parentElement;
+    if (!el) return null;
+    const candidate = el.closest(CANDIDATE_SELECTOR);
+    return candidate ? postRootOf(candidate) : null;
+  }
+
+  function applyFeedFilter(full, mutations) {
+    if (blockedWords.length === 0) {
+      if (full) {
+        for (const root of document.querySelectorAll(`[${feedHider.hiddenAttr}]`)) {
+          feedHider.unhide(root);
+        }
+      }
+      return;
+    }
+
+    if (full) {
+      // Word list changed - fully re-derive: recheck everything currently
+      // hidden (a removed word should instantly unhide it) and drop every
+      // "no match" cache so the next pass re-examines the whole feed.
+      for (const root of document.querySelectorAll(`[${feedHider.hiddenAttr}]`)) {
+        const text = (root.textContent || "").toLowerCase();
+        const match = findMatch(blockedWords, text);
+        if (match) {
+          root.setAttribute(feedHider.hiddenAttr, match);
+        } else {
+          feedHider.unhide(root);
+        }
+      }
+      feedHider.clearAllScanned();
+    } else if (mutations) {
+      // Routine tick: only invalidate posts LinkedIn actually touched, so
+      // this stays cheap regardless of how many posts have piled up in the
+      // feed over the session.
+      for (const m of mutations) {
+        const root = feedRootFromMutationTarget(m.target);
+        if (root) root.removeAttribute(feedHider.scannedAttr);
       }
     }
 
-    if (blockedWords.length === 0) return;
-
     for (const el of document.querySelectorAll(CANDIDATE_SELECTOR)) {
       const root = postRootOf(el);
-      if (root.hasAttribute(feedHider.hiddenAttr)) continue;
+      if (
+        root.hasAttribute(feedHider.hiddenAttr) ||
+        root.hasAttribute(feedHider.scannedAttr)
+      ) {
+        continue;
+      }
       const text = (root.textContent || "").toLowerCase();
       const match = findMatch(blockedWords, text);
-      if (match) feedHider.hide(root, match);
+      if (match) {
+        feedHider.hide(root, match);
+      } else {
+        feedHider.markScanned(root);
+      }
     }
   }
 
@@ -103,11 +166,13 @@
 
   const jobCardHider = makeHider(
     "data-liwb-job-card-hidden",
-    "data-liwb-job-card-prev-display"
+    "data-liwb-job-card-prev-display",
+    "data-liwb-job-card-scanned"
   );
   const jobDetailHider = makeHider(
     "data-liwb-job-detail-hidden",
-    "data-liwb-job-detail-prev-display"
+    "data-liwb-job-detail-prev-display",
+    "data-liwb-job-detail-scanned"
   );
 
   // "job-card-component-ref-*" is LinkedIn's own semantic component key for a
@@ -128,6 +193,13 @@
       el.parentElement?.parentElement ||
       el
     );
+  }
+
+  function jobCardRootFromMutationTarget(target) {
+    const el = target.nodeType === 1 ? target : target.parentElement;
+    if (!el) return null;
+    const candidate = el.closest(JOB_CARD_SELECTOR);
+    return candidate ? jobCardRootOf(candidate) : null;
   }
 
   function extractJobCardInfo(root) {
@@ -158,30 +230,58 @@
     };
   }
 
-  function applyJobCardFilter() {
-    for (const root of document.querySelectorAll(`[${jobCardHider.hiddenAttr}]`)) {
+  function applyJobCardFilter(full, mutations) {
+    const hasFilters = blockedPositions.length > 0 || blockedCompanies.length > 0;
+
+    if (!hasFilters) {
+      if (full) {
+        for (const root of document.querySelectorAll(`[${jobCardHider.hiddenAttr}]`)) {
+          jobCardHider.unhide(root);
+        }
+      }
+      return;
+    }
+
+    if (full) {
+      for (const root of document.querySelectorAll(`[${jobCardHider.hiddenAttr}]`)) {
+        const { position, company } = extractJobCardInfo(root);
+        const match =
+          findMatch(blockedPositions, position) || findMatch(blockedCompanies, company);
+        if (match) {
+          root.setAttribute(jobCardHider.hiddenAttr, match);
+        } else {
+          jobCardHider.unhide(root);
+        }
+      }
+      jobCardHider.clearAllScanned();
+    } else if (mutations) {
+      for (const m of mutations) {
+        const root = jobCardRootFromMutationTarget(m.target);
+        if (root) root.removeAttribute(jobCardHider.scannedAttr);
+      }
+    }
+
+    for (const el of document.querySelectorAll(JOB_CARD_SELECTOR)) {
+      const root = jobCardRootOf(el);
+      if (
+        root.hasAttribute(jobCardHider.hiddenAttr) ||
+        root.hasAttribute(jobCardHider.scannedAttr)
+      ) {
+        continue;
+      }
       const { position, company } = extractJobCardInfo(root);
       const match =
         findMatch(blockedPositions, position) || findMatch(blockedCompanies, company);
       if (match) {
-        root.setAttribute(jobCardHider.hiddenAttr, match);
+        jobCardHider.hide(root, match);
       } else {
-        jobCardHider.unhide(root);
+        jobCardHider.markScanned(root);
       }
-    }
-
-    if (blockedPositions.length === 0 && blockedCompanies.length === 0) return;
-
-    for (const el of document.querySelectorAll(JOB_CARD_SELECTOR)) {
-      const root = jobCardRootOf(el);
-      if (root.hasAttribute(jobCardHider.hiddenAttr)) continue;
-      const { position, company } = extractJobCardInfo(root);
-      const match =
-        findMatch(blockedPositions, position) || findMatch(blockedCompanies, company);
-      if (match) jobCardHider.hide(root, match);
     }
   }
 
+  // Only one details pane exists at a time, so this is already O(1) per
+  // tick - no scanned-cache needed here.
   function applyJobDetailFilter() {
     const pane = document.querySelector(JOB_DETAILS_SELECTOR);
 
@@ -205,18 +305,21 @@
     }
   }
 
-  function applyAllFilters() {
-    applyFeedFilter();
-    applyJobCardFilter();
+  function applyAllFilters({ full = false, mutations = null } = {}) {
+    applyFeedFilter(full, mutations);
+    applyJobCardFilter(full, mutations);
     applyJobDetailFilter();
   }
 
-  function scheduleApply() {
+  function scheduleApply(mutations) {
+    if (mutations) pendingMutations.push(...mutations);
     if (rescanScheduled) return;
     rescanScheduled = true;
     setTimeout(() => {
       rescanScheduled = false;
-      applyAllFilters();
+      const batch = pendingMutations;
+      pendingMutations = [];
+      applyAllFilters({ mutations: batch });
     }, 150);
   }
 
@@ -233,7 +336,7 @@
       blockedCompanies = normalize(data.blockedCompanies);
       blockedPositions = normalize(data.blockedPositions);
       blockedJobDescriptions = normalize(data.blockedJobDescriptions);
-      applyAllFilters();
+      applyAllFilters({ full: true });
     }
   );
 
@@ -258,7 +361,7 @@
       blockedJobDescriptions = normalize(changes.blockedJobDescriptions.newValue);
       changed = true;
     }
-    if (changed) applyAllFilters();
+    if (changed) applyAllFilters({ full: true });
   });
 
   // LinkedIn is a SPA with infinite-scroll feed/results - watch for new content.
