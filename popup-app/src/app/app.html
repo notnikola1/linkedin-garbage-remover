@@ -1,0 +1,79 @@
+<header class="bg-primary text-primary-foreground px-4 py-3">
+  <h1 class="text-[15px] font-semibold">LinkedIn Garbage Remover</h1>
+  <p class="mt-0.5 text-xs opacity-85">Posts and jobs matching these words are hidden or highlighted</p>
+  <z-switch
+    class="mt-2"
+    [zChecked]="revealHidden.value()"
+    (zCheckedChange)="toggleRevealHidden($event)"
+  >
+    <span class="text-xs font-medium text-primary-foreground">Show hidden items</span>
+  </z-switch>
+</header>
+
+<z-tab-group class="px-3 pt-3">
+  <z-tab label="Feed Filter">
+    <div class="px-1 pb-3">
+      <app-word-list-panel
+        storageKey="blockedWords"
+        placeholder="Add words (space-separated)…"
+        emptyMessage="No blocked words yet."
+        [showImportExport]="true"
+        exportFileName="blocked-words.txt"
+      />
+    </div>
+  </z-tab>
+
+  <z-tab label="Job Search Filter">
+    <div class="grid grid-cols-2 gap-4 px-1 pb-3">
+      <div class="flex flex-col gap-4">
+        <app-word-list-panel
+          storageKey="blockedCompanies"
+          heading="Company name"
+          placeholder="Add companies…"
+          emptyMessage="No blocked companies yet."
+        />
+        <app-word-list-panel
+          storageKey="blockedPositions"
+          heading="Position"
+          placeholder="Add positions…"
+          emptyMessage="No blocked positions yet."
+        />
+      </div>
+      <div>
+        <app-word-list-panel
+          storageKey="blockedJobDescriptions"
+          heading="Job description"
+          placeholder="Add words…"
+          emptyMessage="No blocked description words yet."
+        />
+      </div>
+    </div>
+  </z-tab>
+
+  <z-tab label="Highlight">
+    <div class="px-1 pb-3">
+      <app-word-list-panel
+        storageKey="highlightWords"
+        placeholder="Add keywords to highlight…"
+        emptyMessage="No highlighted keywords yet."
+        [showImportExport]="true"
+        exportFileName="highlighted-words.txt"
+      />
+    </div>
+  </z-tab>
+</z-tab-group>
+
+<footer class="border-border mt-1 border-t px-4 py-3">
+  <p class="text-muted-foreground text-[11px] leading-relaxed">
+    Case-insensitive. Feed filter matches anywhere in a post: author, headline, text, hashtags. Job filters match
+    company name, position title, and (for description words) the full job ad body. Highlighted keywords always win
+    over hiding: a post matching both is shown and highlighted, not hidden. "Show hidden items" temporarily reveals
+    everything hidden without changing your lists. Changes apply instantly.
+  </p>
+  <div class="border-border mt-2.5 flex items-center justify-between gap-2 border-t border-dashed pt-2.5 text-xs">
+    <span class="text-muted-foreground">Free forever &middot; more tools at</span>
+    <button z-button zType="link" zSize="sm" class="h-auto p-0" (click)="openWebsite()">
+      Royal SoftWorks &rarr;
+    </button>
+  </div>
+</footer>

@@ -1,0 +1,59 @@
+@if (heading(); as h) {
+  <h2 class="mb-1.5 text-xs font-bold tracking-wide text-muted-foreground uppercase">{{ h }}</h2>
+}
+
+<div class="flex gap-2">
+  <input
+    z-input
+    #wordInput
+    type="text"
+    class="flex-1"
+    [placeholder]="placeholder()"
+    (keydown.enter)="addFromInput()"
+  />
+  <button z-button zType="default" (click)="addFromInput()">Add</button>
+</div>
+
+@if (showImportExport()) {
+  <div class="mt-2 flex gap-2">
+    <button z-button zType="outline" class="flex-1" (click)="triggerImport()">
+      <ng-icon name="lucideUpload" />
+      Import .txt
+    </button>
+    <button z-button zType="outline" class="flex-1" (click)="exportWords()">
+      <ng-icon name="lucideDownload" />
+      Export .txt
+    </button>
+    <input
+      #fileInput
+      type="file"
+      accept=".txt,text/plain"
+      class="hidden"
+      (change)="onFileSelected($event)"
+    />
+  </div>
+}
+
+<button z-button zType="destructive" class="mt-2 w-full" (click)="confirmClearAll()">Remove all</button>
+
+@if (store.words().length) {
+  <ul class="mt-3 flex max-h-[220px] flex-wrap gap-1.5 overflow-y-auto">
+    @for (word of store.words(); track word) {
+      <li>
+        <z-badge zType="secondary" class="gap-1 py-1 pr-1 pl-2.5 text-[13px] font-normal">
+          <span>{{ word }}</span>
+          <button
+            type="button"
+            class="text-muted-foreground hover:bg-destructive/15 hover:text-destructive ml-0.5 flex size-4 items-center justify-center rounded-full transition-colors"
+            [attr.aria-label]="'Remove ' + word"
+            (click)="remove(word)"
+          >
+            <ng-icon name="lucideX" class="size-3!" />
+          </button>
+        </z-badge>
+      </li>
+    }
+  </ul>
+} @else {
+  <z-empty class="mt-2 p-4" zIcon="lucideTag" [zDescription]="emptyMessage()" />
+}

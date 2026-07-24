@@ -68,8 +68,156 @@
   let blockedCompanies = [];
   let blockedPositions = [];
   let blockedJobDescriptions = [];
+  let highlightWords = [];
+  let revealHidden = false;
   let rescanScheduled = false;
   let pendingMutations = [];
+
+  // --- Keyword highlighting -------------------------------------------------
+  // Instead of hiding, marks a container (outline) and wraps the actual
+  // matched text inline (<mark>). Shares the makeHider() scanned-cache idea
+  // via its own makeHighlighter() sibling, and shares the same
+  // full/mutations apply pattern as the hide filters below.
+
+  const HIGHLIGHT_MARK_CLASS = "liwb-highlight-mark";
+
+  function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function unwrapMatches(root) {
+    const marks = root.querySelectorAll(`mark.${HIGHLIGHT_MARK_CLASS}`);
+    if (!marks.length) return;
+    for (const mark of marks) {
+      mark.replaceWith(document.createTextNode(mark.textContent));
+    }
+    root.normalize();
+  }
+
+  // Walks root's text nodes and wraps every occurrence of any highlight
+  // word in a <mark>. Always unwraps first so re-deriving (word list
+  // changed, or LinkedIn edited the post in place) never double-wraps.
+  function wrapMatches(root, words) {
+    unwrapMatches(root);
+    if (words.length === 0) return;
+
+    const regex = new RegExp(`(${words.map(escapeRegExp).join("|")})`, "gi");
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parentTag = node.parentElement ? node.parentElement.tagName : "";
+        if (parentTag === "SCRIPT" || parentTag === "STYLE" || parentTag === "MARK") {
+          return NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    const textNodes = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      regex.lastIndex = 0;
+      if (regex.test(node.textContent)) textNodes.push(node);
+    }
+
+    for (const textNode of textNodes) {
+      const text = textNode.textContent;
+      const frag = document.createDocumentFragment();
+      let lastIndex = 0;
+      regex.lastIndex = 0;
+      let match;
+      while ((match = regex.exec(text))) {
+        if (match.index > lastIndex) {
+          frag.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+        }
+        const mark = document.createElement("mark");
+        mark.className = HIGHLIGHT_MARK_CLASS;
+        mark.textContent = match[0];
+        frag.appendChild(mark);
+        lastIndex = match.index + match[0].length;
+      }
+      if (lastIndex < text.length) {
+        frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+      }
+      textNode.replaceWith(frag);
+    }
+  }
+
+  function makeHighlighter(markedAttr, scannedAttr) {
+    return {
+      markedAttr,
+      scannedAttr,
+      mark(root, word, words) {
+        root.setAttribute(markedAttr, word);
+        root.removeAttribute(scannedAttr);
+        wrapMatches(root, words);
+      },
+      unmark(root) {
+        root.removeAttribute(markedAttr);
+        unwrapMatches(root);
+      },
+      markScanned(root) {
+        root.setAttribute(scannedAttr, "");
+      },
+      clearAllScanned() {
+        for (const el of document.querySelectorAll(`[${scannedAttr}]`)) {
+          el.removeAttribute(scannedAttr);
+        }
+      },
+    };
+  }
+
+  // Washes the whole post/card in color via an absolutely-positioned overlay
+  // rather than setting background-color directly on the root - LinkedIn's
+  // actual white "card" background usually lives on a descendant, not the
+  // root wrapper we mark, so a plain background-color would get hidden
+  // underneath it. The overlay sits visually on top instead (pointer-events:
+  // none keeps every click/hover on the real post working normally).
+  //
+  // The marked root itself is sometimes a feed "lazy-mount" wrapper LinkedIn
+  // renders with inline style="display: contents" (see the hide() comment
+  // above) - an element with display:contents generates no box at all, so a
+  // ::after positioned against IT doesn't get sized to that element; it
+  // falls back to a much larger ancestor and visually washes far more than
+  // one post. position/outline are harmless no-ops on a display:contents
+  // element (nothing to leak), but the ::after + position:absolute overlay
+  // is only ever generated on selectors guaranteed to be a real rendered
+  // box: the actual listitem/card element, never the bare marked root.
+  function injectHighlightStyles() {
+    const style = document.createElement("style");
+    style.textContent = `
+      [data-liwb-feed-highlighted],
+      [data-liwb-feed-highlighted] div[role="listitem"],
+      [data-liwb-job-card-highlighted],
+      [data-liwb-job-detail-highlighted] {
+        position: relative;
+        outline: 2px solid rgba(217, 119, 6, 0.9);
+        outline-offset: -2px;
+        border-radius: 8px;
+      }
+      [data-liwb-feed-highlighted] div[role="listitem"]::after,
+      [data-liwb-feed-highlighted].feed-shared-update-v2::after,
+      [data-liwb-feed-highlighted][data-id^="urn:li:activity"]::after,
+      [data-liwb-job-card-highlighted]::after,
+      [data-liwb-job-detail-highlighted]::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: rgba(251, 191, 36, 0.22);
+        border-radius: inherit;
+        pointer-events: none;
+        z-index: 1;
+      }
+      mark.${HIGHLIGHT_MARK_CLASS} {
+        position: relative;
+        z-index: 2;
+        background: #fbbf24;
+        color: #1d2226;
+        border-radius: 2px;
+        padding: 0 1px;
+      }
+    `;
+    document.documentElement.appendChild(style);
+  }
 
   // --- Feed post filter ---------------------------------------------------
 
@@ -105,6 +253,15 @@
     return candidate ? postRootOf(candidate) : null;
   }
 
+  // A root is only actually hidden when it matches a blocked word, isn't
+  // exempted by also matching a highlight word (highlighting always wins -
+  // applyFeedHighlight has already run and resolved feedHighlighter.markedAttr
+  // for this tick by the time this is called, see applyAllFilters), and the
+  // "show hidden items" toggle isn't on.
+  function shouldHide(match, highlighter, root) {
+    return Boolean(match) && !revealHidden && !root.hasAttribute(highlighter.markedAttr);
+  }
+
   function applyFeedFilter(full, mutations) {
     if (blockedWords.length === 0) {
       if (full) {
@@ -122,7 +279,7 @@
       for (const root of document.querySelectorAll(`[${feedHider.hiddenAttr}]`)) {
         const text = (root.textContent || "").toLowerCase();
         const match = findMatch(blockedWords, text);
-        if (match) {
+        if (shouldHide(match, feedHighlighter, root)) {
           root.setAttribute(feedHider.hiddenAttr, match);
         } else {
           feedHider.unhide(root);
@@ -149,10 +306,64 @@
       }
       const text = (root.textContent || "").toLowerCase();
       const match = findMatch(blockedWords, text);
-      if (match) {
+      if (shouldHide(match, feedHighlighter, root)) {
         feedHider.hide(root, match);
       } else {
         feedHider.markScanned(root);
+      }
+    }
+  }
+
+  const feedHighlighter = makeHighlighter(
+    "data-liwb-feed-highlighted",
+    "data-liwb-feed-highlight-scanned"
+  );
+
+  function applyFeedHighlight(full, mutations) {
+    if (highlightWords.length === 0) {
+      if (full) {
+        for (const root of document.querySelectorAll(`[${feedHighlighter.markedAttr}]`)) {
+          feedHighlighter.unmark(root);
+        }
+      }
+      return;
+    }
+
+    if (full) {
+      for (const root of document.querySelectorAll(`[${feedHighlighter.markedAttr}]`)) {
+        const text = (root.textContent || "").toLowerCase();
+        const match = findMatch(highlightWords, text);
+        if (match) {
+          feedHighlighter.mark(root, match, highlightWords);
+        } else {
+          feedHighlighter.unmark(root);
+        }
+      }
+      feedHighlighter.clearAllScanned();
+    } else if (mutations) {
+      for (const m of mutations) {
+        const root = feedRootFromMutationTarget(m.target);
+        if (root) root.removeAttribute(feedHighlighter.scannedAttr);
+      }
+    }
+
+    for (const el of document.querySelectorAll(CANDIDATE_SELECTOR)) {
+      const root = postRootOf(el);
+      // Runs regardless of current hide state - the hide pass (which runs
+      // after this one, see applyAllFilters) reads feedHighlighter.markedAttr
+      // to exempt matches from being hidden, so this must resolve first.
+      if (
+        root.hasAttribute(feedHighlighter.markedAttr) ||
+        root.hasAttribute(feedHighlighter.scannedAttr)
+      ) {
+        continue;
+      }
+      const text = (root.textContent || "").toLowerCase();
+      const match = findMatch(highlightWords, text);
+      if (match) {
+        feedHighlighter.mark(root, match, highlightWords);
+      } else {
+        feedHighlighter.markScanned(root);
       }
     }
   }
@@ -247,7 +458,7 @@
         const { position, company } = extractJobCardInfo(root);
         const match =
           findMatch(blockedPositions, position) || findMatch(blockedCompanies, company);
-        if (match) {
+        if (shouldHide(match, jobCardHighlighter, root)) {
           root.setAttribute(jobCardHider.hiddenAttr, match);
         } else {
           jobCardHider.unhide(root);
@@ -272,10 +483,65 @@
       const { position, company } = extractJobCardInfo(root);
       const match =
         findMatch(blockedPositions, position) || findMatch(blockedCompanies, company);
-      if (match) {
+      if (shouldHide(match, jobCardHighlighter, root)) {
         jobCardHider.hide(root, match);
       } else {
         jobCardHider.markScanned(root);
+      }
+    }
+  }
+
+  const jobCardHighlighter = makeHighlighter(
+    "data-liwb-job-card-highlighted",
+    "data-liwb-job-card-highlight-scanned"
+  );
+  const jobDetailHighlighter = makeHighlighter(
+    "data-liwb-job-detail-highlighted",
+    "data-liwb-job-detail-highlight-scanned"
+  );
+
+  function applyJobCardHighlight(full, mutations) {
+    if (highlightWords.length === 0) {
+      if (full) {
+        for (const root of document.querySelectorAll(`[${jobCardHighlighter.markedAttr}]`)) {
+          jobCardHighlighter.unmark(root);
+        }
+      }
+      return;
+    }
+
+    if (full) {
+      for (const root of document.querySelectorAll(`[${jobCardHighlighter.markedAttr}]`)) {
+        const { position, company } = extractJobCardInfo(root);
+        const match = findMatch(highlightWords, position) || findMatch(highlightWords, company);
+        if (match) {
+          jobCardHighlighter.mark(root, match, highlightWords);
+        } else {
+          jobCardHighlighter.unmark(root);
+        }
+      }
+      jobCardHighlighter.clearAllScanned();
+    } else if (mutations) {
+      for (const m of mutations) {
+        const root = jobCardRootFromMutationTarget(m.target);
+        if (root) root.removeAttribute(jobCardHighlighter.scannedAttr);
+      }
+    }
+
+    for (const el of document.querySelectorAll(JOB_CARD_SELECTOR)) {
+      const root = jobCardRootOf(el);
+      if (
+        root.hasAttribute(jobCardHighlighter.markedAttr) ||
+        root.hasAttribute(jobCardHighlighter.scannedAttr)
+      ) {
+        continue;
+      }
+      const { position, company } = extractJobCardInfo(root);
+      const match = findMatch(highlightWords, position) || findMatch(highlightWords, company);
+      if (match) {
+        jobCardHighlighter.mark(root, match, highlightWords);
+      } else {
+        jobCardHighlighter.markScanned(root);
       }
     }
   }
@@ -298,14 +564,52 @@
       findMatch(blockedCompanies, company) ||
       findMatch(blockedJobDescriptions, description);
 
-    if (match) {
+    if (shouldHide(match, jobDetailHighlighter, pane)) {
       jobDetailHider.hide(pane, match);
     } else if (pane.hasAttribute(jobDetailHider.hiddenAttr)) {
       jobDetailHider.unhide(pane);
     }
   }
 
+  // Same O(1)-per-tick reasoning as applyJobDetailFilter - one pane, no cache
+  // needed. Runs regardless of current hide state - applyJobDetailFilter
+  // (which runs after this one, see applyAllFilters) reads
+  // jobDetailHighlighter.markedAttr to exempt matches from being hidden.
+  function applyJobDetailHighlight() {
+    const pane = document.querySelector(JOB_DETAILS_SELECTOR);
+
+    for (const marked of document.querySelectorAll(`[${jobDetailHighlighter.markedAttr}]`)) {
+      if (marked !== pane) jobDetailHighlighter.unmark(marked);
+    }
+
+    if (!pane || highlightWords.length === 0) {
+      if (pane && pane.hasAttribute(jobDetailHighlighter.markedAttr)) {
+        jobDetailHighlighter.unmark(pane);
+      }
+      return;
+    }
+
+    const { company, position, description } = extractJobDetailsInfo(pane);
+    const match =
+      findMatch(highlightWords, position) ||
+      findMatch(highlightWords, company) ||
+      findMatch(highlightWords, description);
+
+    if (match) {
+      jobDetailHighlighter.mark(pane, match, highlightWords);
+    } else if (pane.hasAttribute(jobDetailHighlighter.markedAttr)) {
+      jobDetailHighlighter.unmark(pane);
+    }
+  }
+
   function applyAllFilters({ full = false, mutations = null } = {}) {
+    // Highlight resolves first: a root matching a highlight word is exempt
+    // from hiding even if it also matches a blocked word - highlighting
+    // always wins. The hide passes below read each highlighter's
+    // markedAttr, so they must run after.
+    applyFeedHighlight(full, mutations);
+    applyJobCardHighlight(full, mutations);
+    applyJobDetailHighlight();
     applyFeedFilter(full, mutations);
     applyJobCardFilter(full, mutations);
     applyJobDetailFilter();
@@ -323,6 +627,8 @@
     }, 150);
   }
 
+  injectHighlightStyles();
+
   // Initial load of the word lists.
   chrome.storage.sync.get(
     {
@@ -330,12 +636,16 @@
       blockedCompanies: [],
       blockedPositions: [],
       blockedJobDescriptions: [],
+      highlightWords: [],
+      revealHidden: false,
     },
     (data) => {
       blockedWords = normalize(data.blockedWords);
       blockedCompanies = normalize(data.blockedCompanies);
       blockedPositions = normalize(data.blockedPositions);
       blockedJobDescriptions = normalize(data.blockedJobDescriptions);
+      highlightWords = normalize(data.highlightWords);
+      revealHidden = Boolean(data.revealHidden);
       applyAllFilters({ full: true });
     }
   );
@@ -359,6 +669,14 @@
     }
     if (changes.blockedJobDescriptions) {
       blockedJobDescriptions = normalize(changes.blockedJobDescriptions.newValue);
+      changed = true;
+    }
+    if (changes.highlightWords) {
+      highlightWords = normalize(changes.highlightWords.newValue);
+      changed = true;
+    }
+    if (changes.revealHidden) {
+      revealHidden = Boolean(changes.revealHidden.newValue);
       changed = true;
     }
     if (changed) applyAllFilters({ full: true });

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "LinkedIn Garbage Remover",
   "version": "1.0.0",
-  "description": "Hides LinkedIn feed posts that contain words you specify. Manage the word list from the extension popup; changes apply instantly.",
+  "description": "Hides LinkedIn feed posts and job listings that contain words you specify, or highlights them instead. Manage the word lists from the extension popup; changes apply instantly.",
   "permissions": ["storage"],
   "content_scripts": [
     {
@@ -12,7 +12,7 @@
     }
   ],
   "action": {
-    "default_popup": "popup.html",
+    "default_popup": "popup-app/dist/popup-app/browser/index.html",
     "default_title": "LinkedIn Garbage Remover"
   }
 }
