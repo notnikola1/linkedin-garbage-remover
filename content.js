@@ -68,6 +68,7 @@
   let blockedCompanies = [];
   let blockedPositions = [];
   let blockedJobDescriptions = [];
+  let blockedCountries = [];
   let highlightWords = [];
   let revealHidden = false;
   let rescanScheduled = false;
@@ -420,29 +421,67 @@
     const label = dismissBtn ? dismissBtn.getAttribute("aria-label") : "";
     let position = label ? label.slice("Dismiss ".length, -" job".length) : "";
 
+    // Card layout is consistently three short lines: title, company,
+    // location (e.g. "Belgrade, Serbia" / "Remote"). Title comes from the
+    // dismiss button label when present, so paragraphs[0] is only a fallback
+    // for it - company and location keep their fixed paragraph positions
+    // either way.
     const paragraphs = [...root.querySelectorAll("p")]
       .map((p) => p.textContent.trim())
       .filter(Boolean);
     if (!position) position = paragraphs[0] || "";
     const company = paragraphs[1] || "";
+    const location = paragraphs[2] || "";
 
-    return { position: position.toLowerCase(), company: company.toLowerCase() };
+    return {
+      position: position.toLowerCase(),
+      company: company.toLowerCase(),
+      location: location.toLowerCase(),
+    };
+  }
+
+  // Nearest ancestor of `a` that also contains `b` - used to scope location
+  // extraction to just the top-card region instead of the whole pane.
+  function commonAncestor(a, b) {
+    let el = a;
+    while (el && !el.contains(b)) el = el.parentElement;
+    return el;
   }
 
   function extractJobDetailsInfo(pane) {
     const companyLink = pane.querySelector('a[href*="/company/"]');
     const titleLink = pane.querySelector('a[href*="/jobs/view/"]');
     const aboutSection = pane.querySelector('[id^="JobDetails_AboutTheJob_"]');
+    // The details pane has no stable location selector (SDUI class names are
+    // obfuscated/rotate), so location is approximated as the text of the
+    // smallest container wrapping both the title and company links - that
+    // top-card region holds title/company/location/posted-time and nothing
+    // else, so a plain substring match against it is safe.
+    const topCard =
+      companyLink && titleLink ? commonAncestor(titleLink, companyLink) : null;
 
     return {
       company: (companyLink?.textContent || "").trim().toLowerCase(),
       position: (titleLink?.textContent || "").trim().toLowerCase(),
       description: (aboutSection?.textContent || "").trim().toLowerCase(),
+      location: (topCard?.textContent || "").trim().toLowerCase(),
     };
   }
 
+  function matchJobCard(root) {
+    const { position, company, location } = extractJobCardInfo(root);
+    return (
+      findMatch(blockedPositions, position) ||
+      findMatch(blockedCompanies, company) ||
+      findMatch(blockedCountries, location)
+    );
+  }
+
   function applyJobCardFilter(full, mutations) {
-    const hasFilters = blockedPositions.length > 0 || blockedCompanies.length > 0;
+    const hasFilters =
+      blockedPositions.length > 0 ||
+      blockedCompanies.length > 0 ||
+      blockedCountries.length > 0;
 
     if (!hasFilters) {
       if (full) {
@@ -455,9 +494,7 @@
 
     if (full) {
       for (const root of document.querySelectorAll(`[${jobCardHider.hiddenAttr}]`)) {
-        const { position, company } = extractJobCardInfo(root);
-        const match =
-          findMatch(blockedPositions, position) || findMatch(blockedCompanies, company);
+        const match = matchJobCard(root);
         if (shouldHide(match, jobCardHighlighter, root)) {
           root.setAttribute(jobCardHider.hiddenAttr, match);
         } else {
@@ -480,9 +517,7 @@
       ) {
         continue;
       }
-      const { position, company } = extractJobCardInfo(root);
-      const match =
-        findMatch(blockedPositions, position) || findMatch(blockedCompanies, company);
+      const match = matchJobCard(root);
       if (shouldHide(match, jobCardHighlighter, root)) {
         jobCardHider.hide(root, match);
       } else {
@@ -558,11 +593,12 @@
 
     if (!pane) return;
 
-    const { company, position, description } = extractJobDetailsInfo(pane);
+    const { company, position, description, location } = extractJobDetailsInfo(pane);
     const match =
       findMatch(blockedPositions, position) ||
       findMatch(blockedCompanies, company) ||
-      findMatch(blockedJobDescriptions, description);
+      findMatch(blockedJobDescriptions, description) ||
+      findMatch(blockedCountries, location);
 
     if (shouldHide(match, jobDetailHighlighter, pane)) {
       jobDetailHider.hide(pane, match);
@@ -636,6 +672,7 @@
       blockedCompanies: [],
       blockedPositions: [],
       blockedJobDescriptions: [],
+      blockedCountries: [],
       highlightWords: [],
       revealHidden: false,
     },
@@ -644,6 +681,7 @@
       blockedCompanies = normalize(data.blockedCompanies);
       blockedPositions = normalize(data.blockedPositions);
       blockedJobDescriptions = normalize(data.blockedJobDescriptions);
+      blockedCountries = normalize(data.blockedCountries);
       highlightWords = normalize(data.highlightWords);
       revealHidden = Boolean(data.revealHidden);
       applyAllFilters({ full: true });
@@ -669,6 +707,10 @@
     }
     if (changes.blockedJobDescriptions) {
       blockedJobDescriptions = normalize(changes.blockedJobDescriptions.newValue);
+      changed = true;
+    }
+    if (changes.blockedCountries) {
+      blockedCountries = normalize(changes.blockedCountries.newValue);
       changed = true;
     }
     if (changes.highlightWords) {
