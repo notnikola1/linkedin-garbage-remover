@@ -19,6 +19,72 @@
     return null;
   }
 
+  // --- Shared item-root resolution -----------------------------------------
+  // Every surface LinkedIn has migrated to SDUI (feed posts, job cards) now
+  // renders the same shape: the only node we can reliably identify - a
+  // role="listitem", a componentkey - sits a few levels *inside* the visible
+  // item, buried under a chain of single-child wrapper divs, at least one of
+  // which is a display:contents shim that generates no box at all.
+  //
+  // That breaks both of the things we do to an item if we act on the
+  // identified node directly: hiding it leaves the wrappers behind as an empty
+  // shell (their own borders/margins/gap still take up space), and outlining
+  // it draws inside the card rather than around it. So from any identified
+  // node we climb up through wrappers that contain nothing but this one item
+  // and treat the outermost as the item's root.
+  //
+  // Guards, in order: never leave the document, never absorb a wrapper that
+  // holds siblings (that's the list container - taking it would hide every
+  // other item with it), never step into list/page scaffolding, and never
+  // climb more than CLIMB_LIMIT levels even if all of the above pass.
+  const CLIMB_STOP_SELECTOR =
+    'body,main,section,ul,ol,[role="list"],[role="feed"],[role="main"],[data-sdui-screen]';
+  const CLIMB_LIMIT = 4;
+
+  function outermostWrapperOf(el) {
+    let root = el;
+    for (let i = 0; i < CLIMB_LIMIT; i++) {
+      const parent = root.parentElement;
+      if (
+        !parent ||
+        parent.childElementCount !== 1 ||
+        parent.matches(CLIMB_STOP_SELECTOR)
+      ) {
+        break;
+      }
+      root = parent;
+    }
+    return root;
+  }
+
+  // An element with display:contents generates no box of its own, so
+  // position/outline are silent no-ops on it and an absolutely-positioned
+  // ::after skips it entirely - anchoring to some much larger ancestor and
+  // washing far more than the one item. Both of LinkedIn's shim flavours
+  // announce themselves in the markup (a data attribute on the new SDUI one,
+  // an inline style on the older feed lazy-mount wrapper), so this is decided
+  // structurally rather than via getComputedStyle - which would otherwise
+  // report "none" for an item we are in the middle of unhiding.
+  function generatesNoBox(el) {
+    return (
+      el.getAttribute("data-display-contents") === "true" ||
+      el.style.display === "contents"
+    );
+  }
+
+  // Nearest descendant-or-self of root that actually renders a box - the
+  // element visual treatment (outline, wash overlay) has to go on.
+  function boxElementOf(root) {
+    let el = root;
+    for (let i = 0; i < CLIMB_LIMIT; i++) {
+      if (!generatesNoBox(el)) break;
+      const child = el.firstElementChild;
+      if (!child) break;
+      el = child;
+    }
+    return el;
+  }
+
   // Creates a hide/unhide pair bound to a given set of marker attributes,
   // so feed posts, job cards and the job details pane can each be tracked
   // independently without stepping on one another.
@@ -30,28 +96,24 @@
   // items as you scroll, so without this cache the per-tick cost grows
   // unbounded for the life of the tab - that's what was driving memory/CPU
   // through the roof on long sessions.
-  function makeHider(hiddenAttr, prevDisplayAttr, scannedAttr) {
+  // Hiding is done purely by setting hiddenAttr - the injected stylesheet
+  // turns that attribute into display:none !important (see injectStyles).
+  // Nothing touches root.style, which matters twice over: we never have to
+  // save/restore whatever inline display LinkedIn had put there, and
+  // generatesNoBox() can keep reading root.style.display as the truth about
+  // the element rather than seeing a "none" we wrote ourselves. An important
+  // author rule still outranks a normal inline declaration, so LinkedIn's own
+  // inline "display: contents" doesn't win the element back.
+  function makeHider(hiddenAttr, scannedAttr) {
     return {
       hiddenAttr,
       scannedAttr,
       hide(root, word) {
-        if (!root.hasAttribute(prevDisplayAttr)) {
-          // e.g. a lazy-mount wrapper carries inline "display: contents" - keep it for restore
-          root.setAttribute(prevDisplayAttr, root.style.display || "");
-        }
         root.setAttribute(hiddenAttr, word);
         root.removeAttribute(scannedAttr);
-        root.style.setProperty("display", "none", "important");
       },
       unhide(root) {
-        const prev = root.getAttribute(prevDisplayAttr) || "";
-        if (prev) {
-          root.style.display = prev;
-        } else {
-          root.style.removeProperty("display");
-        }
         root.removeAttribute(hiddenAttr);
-        root.removeAttribute(prevDisplayAttr);
       },
       markScanned(root) {
         root.setAttribute(scannedAttr, "");
@@ -67,6 +129,10 @@
   let blockedWords = [];
   let blockedCompanies = [];
   let blockedPositions = [];
+  // Matched against the same title line as blockedPositions - two independent
+  // vocabularies over one field, so seniority words and the tag junk LinkedIn
+  // crams into titles can be curated (and cleared) separately.
+  let blockedJobTitles = [];
   let blockedJobDescriptions = [];
   let blockedCountries = [];
   let highlightWords = [];
@@ -143,6 +209,12 @@
     }
   }
 
+  // Carries the visual treatment (outline + wash overlay). Kept separate from
+  // the marked-root attributes so the CSS is one rule for every surface
+  // instead of a per-surface list of selectors that has to be re-guessed every
+  // time LinkedIn reshuffles its wrappers.
+  const HIGHLIGHT_BOX_ATTR = "data-liwb-highlight-box";
+
   function makeHighlighter(markedAttr, scannedAttr) {
     return {
       markedAttr,
@@ -150,10 +222,15 @@
       mark(root, word, words) {
         root.setAttribute(markedAttr, word);
         root.removeAttribute(scannedAttr);
+        boxElementOf(root).setAttribute(HIGHLIGHT_BOX_ATTR, "");
         wrapMatches(root, words);
       },
       unmark(root) {
         root.removeAttribute(markedAttr);
+        root.removeAttribute(HIGHLIGHT_BOX_ATTR);
+        for (const box of root.querySelectorAll(`[${HIGHLIGHT_BOX_ATTR}]`)) {
+          box.removeAttribute(HIGHLIGHT_BOX_ATTR);
+        }
         unwrapMatches(root);
       },
       markScanned(root) {
@@ -167,39 +244,35 @@
     };
   }
 
-  // Washes the whole post/card in color via an absolutely-positioned overlay
-  // rather than setting background-color directly on the root - LinkedIn's
-  // actual white "card" background usually lives on a descendant, not the
-  // root wrapper we mark, so a plain background-color would get hidden
-  // underneath it. The overlay sits visually on top instead (pointer-events:
-  // none keeps every click/hover on the real post working normally).
+  // The extension's whole visual footprint, in one stylesheet.
   //
-  // The marked root itself is sometimes a feed "lazy-mount" wrapper LinkedIn
-  // renders with inline style="display: contents" (see the hide() comment
-  // above) - an element with display:contents generates no box at all, so a
-  // ::after positioned against IT doesn't get sized to that element; it
-  // falls back to a much larger ancestor and visually washes far more than
-  // one post. position/outline are harmless no-ops on a display:contents
-  // element (nothing to leak), but the ::after + position:absolute overlay
-  // is only ever generated on selectors guaranteed to be a real rendered
-  // box: the actual listitem/card element, never the bare marked root.
-  function injectHighlightStyles() {
+  // Hiding: every hider's hiddenAttr listed once. !important is what lets this
+  // outrank LinkedIn's own inline display declarations on the wrappers we mark.
+  //
+  // Highlighting: washes the post/card in color via an absolutely-positioned
+  // overlay rather than setting background-color directly - LinkedIn's actual
+  // white "card" background usually lives on a descendant, not the root we
+  // mark, so a plain background-color would end up hidden underneath it. The
+  // overlay sits visually on top instead (pointer-events: none keeps every
+  // click/hover on the real post working normally). Both rules key off the
+  // single HIGHLIGHT_BOX_ATTR that mark() puts on boxElementOf(root), so
+  // neither needs to know which surface it is decorating or how deep LinkedIn
+  // currently buries the rendered box.
+  function injectStyles() {
     const style = document.createElement("style");
     style.textContent = `
-      [data-liwb-feed-highlighted],
-      [data-liwb-feed-highlighted] div[role="listitem"],
-      [data-liwb-job-card-highlighted],
-      [data-liwb-job-detail-highlighted] {
+      [data-liwb-hidden],
+      [data-liwb-job-card-hidden],
+      [data-liwb-job-detail-hidden] {
+        display: none !important;
+      }
+      [${HIGHLIGHT_BOX_ATTR}] {
         position: relative;
         outline: 2px solid rgba(217, 119, 6, 0.9);
         outline-offset: -2px;
         border-radius: 8px;
       }
-      [data-liwb-feed-highlighted] div[role="listitem"]::after,
-      [data-liwb-feed-highlighted].feed-shared-update-v2::after,
-      [data-liwb-feed-highlighted][data-id^="urn:li:activity"]::after,
-      [data-liwb-job-card-highlighted]::after,
-      [data-liwb-job-detail-highlighted]::after {
+      [${HIGHLIGHT_BOX_ATTR}]::after {
         content: "";
         position: absolute;
         inset: 0;
@@ -222,25 +295,30 @@
 
   // --- Feed post filter ---------------------------------------------------
 
-  const feedHider = makeHider(
-    "data-liwb-hidden",
-    "data-liwb-prev-display",
-    "data-liwb-scanned"
-  );
+  const feedHider = makeHider("data-liwb-hidden", "data-liwb-scanned");
 
-  // LinkedIn's feed DOM has changed over time; cover both variants.
-  // New (2025+) feed: obfuscated class names, posts are div[role="listitem"]
-  // inside <main>, wrapped by a div[data-lazy-mount-id] mount node.
+  // LinkedIn's feed DOM has changed over time; cover every variant.
+  // 2026 SDUI feed: obfuscated class names, posts are div[role="listitem"]
+  // carrying a componentkey, nested inside plain wrapper divs.
+  // 2025 feed: same div[role="listitem"], wrapped by a div[data-lazy-mount-id].
   // Classic feed: .feed-shared-update-v2 / div[data-id^="urn:li:activity"].
+  //
+  // The listitem rule used to be scoped to `main div[role="listitem"]`. The
+  // SDUI feed no longer puts posts under a <main>, so that scope silently
+  // matched nothing and the whole feed filter stopped running - posts came
+  // back without even a data-liwb-scanned marker on them. Matching listitems
+  // document-wide is the more durable choice: this content script only runs on
+  // LinkedIn, and a blocked word turning up in some other list is a thing the
+  // user asked to not see either way.
   const CANDIDATE_SELECTOR = [
-    'main div[role="listitem"]',
+    'div[role="listitem"]',
     "div.feed-shared-update-v2",
     'div[data-id^="urn:li:activity"]',
   ].join(",");
 
   // Hide the outermost wrapper of the post so no empty shell remains.
   function postRootOf(el) {
-    return el.closest("div[data-lazy-mount-id]") || el;
+    return el.closest("div[data-lazy-mount-id]") || outermostWrapperOf(el);
   }
 
   // Walk up from a mutated node to the feed post root it belongs to, if any.
@@ -373,17 +451,16 @@
   // Two surfaces on LinkedIn's job search pages:
   //  - the results list, made of individual job cards
   //  - the details pane for whichever job is currently open
-  // Company/position words apply to both; description words only apply to
-  // the details pane, since the results list doesn't show the job body.
+  // Company, position, job-title and country words apply to both; description
+  // words only apply to the details pane, since the results list doesn't show
+  // the job body.
 
   const jobCardHider = makeHider(
     "data-liwb-job-card-hidden",
-    "data-liwb-job-card-prev-display",
     "data-liwb-job-card-scanned"
   );
   const jobDetailHider = makeHider(
     "data-liwb-job-detail-hidden",
-    "data-liwb-job-detail-prev-display",
     "data-liwb-job-detail-scanned"
   );
 
@@ -398,12 +475,17 @@
   const JOB_DETAILS_SELECTOR =
     '[data-sdui-screen="com.linkedin.sdui.flagshipnav.jobs.SemanticJobDetails"]';
 
+  // The 2026 job list dropped the <li> wrappers: a card is now a plain <div>
+  // (the one carrying the border/background) around a display:contents shim,
+  // with componentkey on *two* nested nodes inside it. The shared climb
+  // collapses both of those onto the same card root - previously one card
+  // resolved to two different roots and so got scanned, hidden and highlighted
+  // twice over, stacking two translucent overlays.
   function jobCardRootOf(el) {
     return (
       el.closest("li[data-occludable-job-id]") ||
       el.closest("li") ||
-      el.parentElement?.parentElement ||
-      el
+      outermostWrapperOf(el)
     );
   }
 
@@ -414,6 +496,30 @@
     return candidate ? jobCardRootOf(candidate) : null;
   }
 
+  // Most card lines are rendered twice - a screen-reader copy followed by an
+  // aria-hidden visual copy ("Posted 2 days ago" + "2 days ago") - so plain
+  // textContent comes back doubled. Reading the accessible text drops the
+  // duplicate half.
+  function accessibleText(el) {
+    let out = "";
+    for (const node of el.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        out += node.textContent;
+      } else if (
+        node.nodeType === Node.ELEMENT_NODE &&
+        node.getAttribute("aria-hidden") !== "true"
+      ) {
+        out += accessibleText(node);
+      }
+    }
+    return out;
+  }
+
+  // Falls back to raw text for the rare line whose entire body is aria-hidden.
+  function cardLineText(el) {
+    return accessibleText(el).trim() || (el.textContent || "").trim();
+  }
+
   function extractJobCardInfo(root) {
     const dismissBtn = root.querySelector(
       'button[aria-label^="Dismiss "][aria-label$=" job"]'
@@ -421,17 +527,23 @@
     const label = dismissBtn ? dismissBtn.getAttribute("aria-label") : "";
     let position = label ? label.slice("Dismiss ".length, -" job".length) : "";
 
-    // Card layout is consistently three short lines: title, company,
-    // location (e.g. "Belgrade, Serbia" / "Remote"). Title comes from the
-    // dismiss button label when present, so paragraphs[0] is only a fallback
-    // for it - company and location keep their fixed paragraph positions
-    // either way.
-    const paragraphs = [...root.querySelectorAll("p")]
-      .map((p) => p.textContent.trim())
-      .filter(Boolean);
-    if (!position) position = paragraphs[0] || "";
-    const company = paragraphs[1] || "";
-    const location = paragraphs[2] || "";
+    // Card layout is a run of short lines - title, company, location
+    // (e.g. "Belgrade, Serbia" / "Remote") - followed by whatever extras
+    // LinkedIn is currently appending: salary, "Posted 2 days ago", a " · "
+    // separator, "Easy Apply". Company and location are read relative to the
+    // title line rather than at fixed indices, so a promo/badge line rendered
+    // above the title doesn't shift them. Title itself comes from the dismiss
+    // button label when present; the first line is only a fallback for it.
+    const lines = [...root.querySelectorAll("p")].map(cardLineText).filter(Boolean);
+
+    let titleIndex = position
+      ? lines.findIndex((line) => line.toLowerCase().includes(position.toLowerCase()))
+      : -1;
+    if (titleIndex === -1) titleIndex = 0;
+    if (!position) position = lines[titleIndex] || "";
+
+    const company = lines[titleIndex + 1] || "";
+    const location = lines[titleIndex + 2] || "";
 
     return {
       position: position.toLowerCase(),
@@ -472,6 +584,7 @@
     const { position, company, location } = extractJobCardInfo(root);
     return (
       findMatch(blockedPositions, position) ||
+      findMatch(blockedJobTitles, position) ||
       findMatch(blockedCompanies, company) ||
       findMatch(blockedCountries, location)
     );
@@ -480,6 +593,7 @@
   function applyJobCardFilter(full, mutations) {
     const hasFilters =
       blockedPositions.length > 0 ||
+      blockedJobTitles.length > 0 ||
       blockedCompanies.length > 0 ||
       blockedCountries.length > 0;
 
@@ -596,6 +710,7 @@
     const { company, position, description, location } = extractJobDetailsInfo(pane);
     const match =
       findMatch(blockedPositions, position) ||
+      findMatch(blockedJobTitles, position) ||
       findMatch(blockedCompanies, company) ||
       findMatch(blockedJobDescriptions, description) ||
       findMatch(blockedCountries, location);
@@ -663,7 +778,7 @@
     }, 150);
   }
 
-  injectHighlightStyles();
+  injectStyles();
 
   // Initial load of the word lists.
   chrome.storage.sync.get(
@@ -671,6 +786,7 @@
       blockedWords: [],
       blockedCompanies: [],
       blockedPositions: [],
+      blockedJobTitles: [],
       blockedJobDescriptions: [],
       blockedCountries: [],
       highlightWords: [],
@@ -680,6 +796,7 @@
       blockedWords = normalize(data.blockedWords);
       blockedCompanies = normalize(data.blockedCompanies);
       blockedPositions = normalize(data.blockedPositions);
+      blockedJobTitles = normalize(data.blockedJobTitles);
       blockedJobDescriptions = normalize(data.blockedJobDescriptions);
       blockedCountries = normalize(data.blockedCountries);
       highlightWords = normalize(data.highlightWords);
@@ -703,6 +820,10 @@
     }
     if (changes.blockedPositions) {
       blockedPositions = normalize(changes.blockedPositions.newValue);
+      changed = true;
+    }
+    if (changes.blockedJobTitles) {
+      blockedJobTitles = normalize(changes.blockedJobTitles.newValue);
       changed = true;
     }
     if (changes.blockedJobDescriptions) {

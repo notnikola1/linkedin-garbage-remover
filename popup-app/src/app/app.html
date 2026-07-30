@@ -39,6 +39,12 @@
           emptyMessage="No blocked positions yet."
         />
         <app-word-list-panel
+          storageKey="blockedJobTitles"
+          heading="Job title"
+          placeholder="Add title words…"
+          emptyMessage="No blocked title words yet."
+        />
+        <app-word-list-panel
           storageKey="blockedCountries"
           heading="Country"
           placeholder="Add countries…"
@@ -72,7 +78,9 @@
 <footer class="border-border mt-1 border-t px-4 py-3">
   <p class="text-muted-foreground text-[11px] leading-relaxed">
     Case-insensitive. Feed filter matches anywhere in a post: author, headline, text, hashtags. Job filters match
-    company name, position title, location/country, and (for description words) the full job ad body. Highlighted keywords always win
+    company name, location/country, and (for description words) the full job ad body. "Position" and "Job title" both
+    match the job's title line &mdash; two separate lists over the same field, so you can keep role words apart from the
+    tag junk LinkedIn crams into titles. Highlighted keywords always win
     over hiding: a post matching both is shown and highlighted, not hidden. "Show hidden items" temporarily reveals
     everything hidden without changing your lists. Changes apply instantly.
   </p>
